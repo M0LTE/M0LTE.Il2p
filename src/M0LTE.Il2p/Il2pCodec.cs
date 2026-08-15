@@ -16,8 +16,15 @@ namespace M0LTE.Il2p;
 /// confidence-aware path, and only when errors-only decoding had already failed. A frame
 /// recovered this way leaned on receiver confidence as well as parity; the count is the
 /// honest measure of how hard.</param>
+/// <param name="ChasedBits">Wire bits chase decoding flipped to recover the frame -
+/// non-zero only on the bit-confidence path, and only when both errors-only decoding and
+/// the erasure ladder had already failed. Each was one of the least-confident bits the
+/// demodulator delivered, and Reed-Solomon (with parity in reserve) accepted the flipped
+/// word; like <see cref="ErasedSymbols"/>, the count is the honest measure of how much of
+/// the frame's recovery rests on receiver confidence rather than parity alone.</param>
 public readonly record struct Il2pDecodeInfo(
-    Il2pHeaderType HeaderType, int CorrectedSymbols, bool? CrcValid, int ErasedSymbols = 0);
+    Il2pHeaderType HeaderType, int CorrectedSymbols, bool? CrcValid, int ErasedSymbols = 0,
+    int ChasedBits = 0);
 
 /// <summary>
 /// Whole-frame IL2P encoder/decoder (spec draft v0.6), covering both header types, the
@@ -157,16 +164,20 @@ public static class Il2pCodec
 
     /// <summary>
     /// <see cref="TryDecodeHeader(ReadOnlySpan{byte}, out Il2pHeaderType, out int, out int)"/>
-    /// with per-byte receiver confidence: when errors-only decoding fails, the weakest wire
-    /// bytes are retried as Reed-Solomon erasures (see the confidence-aware
+    /// with receiver confidence: when errors-only decoding fails, the confidence hints buy
+    /// a second chance (see the confidence-aware
     /// <see cref="TryDecode(ReadOnlySpan{byte}, bool, ReadOnlySpan{float}, out byte[], out Il2pDecodeInfo)"/>
-    /// for the contract). The header's 2-parity code corrects one unlocated error; with the
-    /// two damaged bytes flagged it corrects both, which decides whether a short frame is
-    /// collected at all.
+    /// for the contract). The header's 2-parity code corrects one unlocated error and can
+    /// afford no speculative erasures, so per-byte confidence buys it nothing - its rescue
+    /// is bit-level chase decoding, which needs per-bit confidence: pass 8 entries per wire
+    /// byte (bit order as transmitted, MSB first) to enable it. Whether a damaged header
+    /// decodes is what decides whether a short frame is collected at all.
     /// </summary>
     /// <param name="headerWire">The 15 header wire bytes following the sync word.</param>
-    /// <param name="confidence">Per-byte confidence aligned to <paramref name="headerWire"/>
-    /// (lower = less reliable), or empty for hard-decision decoding.</param>
+    /// <param name="confidence">Receiver confidence aligned to <paramref name="headerWire"/>
+    /// (lower = less reliable): one entry per wire byte, or one per wire bit (8x, MSB
+    /// first) to enable bit-level chase. Empty for hard-decision decoding; any other
+    /// length fails the decode.</param>
     /// <param name="headerType">Which IL2P header mapping the frame uses.</param>
     /// <param name="payloadByteCount">Payload bytes the header says follow.</param>
     /// <param name="correctedSymbols">Bytes Reed-Solomon repaired in the header block.</param>
@@ -185,12 +196,19 @@ public static class Il2pCodec
             return false;
         }
 
+        if (!TrySplitConfidence(
+                confidence, headerWire.Length, HeaderWireLength,
+                out ReadOnlySpan<float> byteConfidence, out ReadOnlySpan<float> bitConfidence))
+        {
+            return false;
+        }
+
         Span<byte> block = stackalloc byte[HeaderWireLength];
         headerWire[..HeaderWireLength].CopyTo(block);
         int corrected = DecodeBlock(
             HeaderRs, block, headerWire[..HeaderWireLength],
-            confidence.IsEmpty ? [] : confidence[..HeaderWireLength], HeaderErasureLadder,
-            out int erased);
+            byteConfidence, bitConfidence, HeaderErasureLadder, HeaderChase,
+            out int erased, out _);
         if (corrected < 0)
         {
             return false;
@@ -223,22 +241,30 @@ public static class Il2pCodec
 
     /// <summary>
     /// <see cref="TryDecode(ReadOnlySpan{byte}, bool, out byte[], out Il2pDecodeInfo)"/> with
-    /// per-byte receiver confidence: whenever a block fails errors-only Reed-Solomon
-    /// decoding, its weakest bytes are retried as erasures. Each erasure costs one parity
-    /// symbol where an unlocated error costs two, so a block whose damage the confidence
-    /// flags actually cover corrects up to twice as many bytes - the difference between
-    /// losing and keeping a frame that took a fade through one block. The retry ladder tries
-    /// progressively fewer erasures (leaving tolerance for damage the flags missed), and
-    /// every attempt is still bound by the code's own re-syndrome check; on an IL2P+CRC link
-    /// the trailing CRC remains the end-to-end arbiter of the whole frame.
+    /// receiver confidence: whenever a block fails errors-only Reed-Solomon decoding, its
+    /// weakest bytes are retried as erasures. Each erasure costs one parity symbol where an
+    /// unlocated error costs two, so a block whose damage the confidence flags actually
+    /// cover corrects up to twice as many bytes - the difference between losing and keeping
+    /// a frame that took a fade through one block. The retry ladder tries progressively
+    /// fewer erasures (leaving tolerance for damage the flags missed). With per-bit
+    /// confidence (8 entries per wire byte) a block the ladder still cannot read gets one
+    /// more chance, chase decoding: the least-confident individual bits are flipped in
+    /// combination and each flipped word is retried - the rescue for scattered bit errors
+    /// too spread out for erasures, and the only rescue the 2-parity header has at all.
+    /// Every attempt is still bound by the code's own re-syndrome check with parity in
+    /// reserve; on an IL2P+CRC link the trailing CRC remains the end-to-end arbiter of the
+    /// whole frame.
     /// </summary>
     /// <param name="il2pWire">Header, payload blocks and optional CRC trailer, as received.</param>
     /// <param name="hasTrailingCrc">Whether the link uses IL2P+CRC.</param>
-    /// <param name="byteConfidence">Per-byte confidence aligned to <paramref name="il2pWire"/>
-    /// (lower = less reliable; the scale is the caller's, only the ordering matters), or
-    /// empty for hard-decision decoding.</param>
+    /// <param name="byteConfidence">Receiver confidence aligned to <paramref name="il2pWire"/>
+    /// (lower = less reliable; the scale is the caller's, only the ordering matters): one
+    /// entry per wire byte, or one per wire bit (8x, bit order as transmitted, MSB first)
+    /// to enable bit-level chase. Empty for hard-decision decoding; any other length fails
+    /// the decode.</param>
     /// <param name="ax25Frame">The reconstructed AX.25 frame (no flags, no FCS).</param>
-    /// <param name="info">Decode diagnostics, including how many bytes were erased.</param>
+    /// <param name="info">Decode diagnostics, including how many bytes were erased and how
+    /// many bits were chased.</param>
     public static bool TryDecode(
         ReadOnlySpan<byte> il2pWire, bool hasTrailingCrc, ReadOnlySpan<float> byteConfidence,
         out byte[] ax25Frame, out Il2pDecodeInfo info)
@@ -247,7 +273,9 @@ public static class Il2pCodec
         info = default;
 
         if (il2pWire.Length < HeaderWireLength
-            || (!byteConfidence.IsEmpty && byteConfidence.Length != il2pWire.Length))
+            || !TrySplitConfidence(
+                byteConfidence, il2pWire.Length, il2pWire.Length,
+                out ReadOnlySpan<float> perByte, out ReadOnlySpan<float> perBit))
         {
             return false;
         }
@@ -256,8 +284,9 @@ public static class Il2pCodec
         il2pWire[..HeaderWireLength].CopyTo(headerBlock);
         int corrected = DecodeBlock(
             HeaderRs, headerBlock, il2pWire[..HeaderWireLength],
-            byteConfidence.IsEmpty ? [] : byteConfidence[..HeaderWireLength],
-            HeaderErasureLadder, out int erased);
+            perByte.IsEmpty ? [] : perByte[..HeaderWireLength],
+            perBit.IsEmpty ? [] : perBit[..(HeaderWireLength * 8)],
+            HeaderErasureLadder, HeaderChase, out int erased, out int chased);
         if (corrected < 0)
         {
             return false;
@@ -288,8 +317,9 @@ public static class Il2pCodec
             il2pWire.Slice(inPos, wireSize).CopyTo(codeword);
             int blockCorrected = DecodeBlock(
                 PayloadRs, codeword, il2pWire.Slice(inPos, wireSize),
-                byteConfidence.IsEmpty ? [] : byteConfidence.Slice(inPos, wireSize),
-                PayloadErasureLadder, out int blockErased);
+                perByte.IsEmpty ? [] : perByte.Slice(inPos, wireSize),
+                perBit.IsEmpty ? [] : perBit.Slice(inPos * 8, wireSize * 8),
+                PayloadErasureLadder, PayloadChase, out int blockErased, out int blockChased);
             if (blockCorrected < 0)
             {
                 return false;
@@ -297,6 +327,7 @@ public static class Il2pCodec
 
             corrected += blockCorrected;
             erased += blockErased;
+            chased += blockChased;
             Il2pScrambler.Descramble(codeword[..size]);
             codeword[..size].CopyTo(payload.AsSpan(outPos));
             inPos += wireSize;
@@ -337,7 +368,7 @@ public static class Il2pCodec
             crcValid = received == Crc16X25.Compute(ax25Frame);
         }
 
-        info = new Il2pDecodeInfo(headerType, corrected, crcValid, erased);
+        info = new Il2pDecodeInfo(headerType, corrected, crcValid, erased, chased);
         return true;
     }
 
@@ -358,28 +389,122 @@ public static class Il2pCodec
     /// The header's 2-parity code affords no speculative erasures at all: any rung would
     /// spend both parity symbols and accept whatever interpolation produced - a hallucinated
     /// header that sizes a bogus collection. Erasure rescue is a payload-block tool; a
-    /// damaged header's remaining hope is bit-level chase decoding arbitrated by the
-    /// trailing CRC, which is future work (pdn-soundmodem docs/rx-roadmap.md workstream 1).
+    /// damaged header's rescue is bit-level chase decoding (<see cref="HeaderChase"/>).
     /// </summary>
     private static readonly (int Erasures, int MaxErrors)[] HeaderErasureLadder = [];
 
     /// <summary>
-    /// Decodes one Reed-Solomon block: errors-only first and, when that fails and the
-    /// caller supplied confidence, retrying from <paramref name="original"/> with the
-    /// weakest bytes erased, down the <paramref name="ladder"/>. <paramref name="working"/>
-    /// holds the decoded block on success.
+    /// How chase decoding may probe a block that failed both errors-only decoding and the
+    /// erasure ladder: flip every combination of up to <see cref="MaxFlips"/> of the
+    /// block's <see cref="Width"/> least-confident bits, and retry Reed-Solomon on each
+    /// flipped word allowing at most <see cref="MaxLocatedErrors"/> located errors on top.
+    /// </summary>
+    /// <param name="Width">How many of the block's least-confident bits are candidates.</param>
+    /// <param name="MaxFlips">Largest number of candidate bits flipped at once.</param>
+    /// <param name="MaxLocatedErrors">Cap on errors Berlekamp-Massey may locate in a
+    /// flipped word - the reserve discipline, per attempt, exactly as the erasure ladder
+    /// keeps it (see <see cref="PayloadErasureLadder"/>).</param>
+    private readonly record struct ChaseBudget(int Width, int MaxFlips, int MaxLocatedErrors);
+
+    /// <summary>
+    /// The header's chase budget: any combination of its 12 weakest bits (of 120), and the
+    /// flipped word must be an exact codeword - zero located errors on top. The 2-parity
+    /// code has no reserve to keep: a decode that corrects one error has spent both parity
+    /// symbols, leaving nothing to check itself against, and roughly one random word in 17
+    /// sits within one byte of a codeword - across 4095 candidates that would accept a
+    /// wrong header almost every time. Requiring the exact codeword makes each candidate a
+    /// full 16-bit syndrome check (~2^-16 false accept), so the first hit is almost surely
+    /// the transmitted header. A wrongly-sized collection would in any case be rejected by
+    /// the payload blocks behind it and rewound by the deframer's backtracking - chase
+    /// risks compute, never a delivered frame.
+    /// </summary>
+    private static readonly ChaseBudget HeaderChase = new(Width: 12, MaxFlips: 12, MaxLocatedErrors: 0);
+
+    /// <summary>
+    /// A payload block's chase budget: up to 3 of its 12 weakest bits flipped at once
+    /// (298 candidates), each retried allowing 7 located errors - 2 x 7 = 14 of the 16
+    /// parity symbols, the same two-in-reserve discipline as the erasure ladder's rungs.
+    /// This reaches the scattered-damage pattern erasures cannot: ten single-bit errors
+    /// across ten bytes is beyond every ladder rung (up to 14 erasures cover at most the
+    /// 14 weakest BYTES, and byte ranking must be nearly perfect), but three flips plus
+    /// seven located errors read it whenever three of the damaged bits rank weak.
+    /// </summary>
+    private static readonly ChaseBudget PayloadChase = new(Width: 12, MaxFlips: 3, MaxLocatedErrors: 7);
+
+    /// <summary>Splits a caller's confidence span by its length: one entry per wire byte,
+    /// one per wire bit (8x), or empty for hard-decision decoding. Any other length is the
+    /// caller's error and fails the decode rather than being silently misaligned.</summary>
+    private static bool TrySplitConfidence(
+        ReadOnlySpan<float> confidence, int wireLength, int usedLength,
+        out ReadOnlySpan<float> byteConfidence, out ReadOnlySpan<float> bitConfidence)
+    {
+        byteConfidence = [];
+        bitConfidence = [];
+        if (confidence.IsEmpty)
+        {
+            return true;
+        }
+
+        if (confidence.Length == wireLength)
+        {
+            byteConfidence = confidence[..usedLength];
+            return true;
+        }
+
+        if (confidence.Length == wireLength * 8)
+        {
+            bitConfidence = confidence[..(usedLength * 8)];
+            return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Decodes one Reed-Solomon block: errors-only first; when that fails and the caller
+    /// supplied confidence, retrying from <paramref name="original"/> with the weakest
+    /// bytes erased, down the <paramref name="ladder"/>; and when the ladder fails too and
+    /// the confidence is per-bit, chase decoding under <paramref name="chase"/>.
+    /// <paramref name="working"/> holds the decoded block on success. At most one of
+    /// <paramref name="byteConfidence"/> and <paramref name="bitConfidence"/> is non-empty
+    /// (<see cref="TrySplitConfidence"/>); the ladder derives a byte's confidence from its
+    /// bits when only bits were given - a byte is as reliable as its least reliable bit.
     /// </summary>
     /// <returns>Corrected byte count, or -1 when every attempt fails.</returns>
     private static int DecodeBlock(
         ReedSolomon rs, Span<byte> working, ReadOnlySpan<byte> original,
-        ReadOnlySpan<float> confidence, (int Erasures, int MaxErrors)[] ladder, out int erased)
+        ReadOnlySpan<float> byteConfidence, ReadOnlySpan<float> bitConfidence,
+        (int Erasures, int MaxErrors)[] ladder, ChaseBudget chase,
+        out int erased, out int chasedBits)
     {
         erased = 0;
+        chasedBits = 0;
         int corrected = rs.Decode(working);
-        if (corrected >= 0 || confidence.IsEmpty)
+        if (corrected >= 0 || (byteConfidence.IsEmpty && bitConfidence.IsEmpty))
         {
             return corrected;
         }
+
+        Span<float> derived = byteConfidence.IsEmpty ? stackalloc float[original.Length] : Span<float>.Empty;
+        if (byteConfidence.IsEmpty)
+        {
+            for (int i = 0; i < original.Length; i++)
+            {
+                float min = bitConfidence[i * 8];
+                for (int b = 1; b < 8; b++)
+                {
+                    float c = bitConfidence[(i * 8) + b];
+                    if (c < min)
+                    {
+                        min = c;
+                    }
+                }
+
+                derived[i] = min;
+            }
+        }
+
+        ReadOnlySpan<float> ladderConfidence = byteConfidence.IsEmpty ? derived : byteConfidence;
 
         Span<int> weakest = stackalloc int[Il2pBlockLayout.ParitySymbolsPerBlock];
         foreach ((int erasureCount, int maxErrors) in ladder)
@@ -402,7 +527,7 @@ public static class Il2pCodec
                         continue;
                     }
 
-                    if (best < 0 || confidence[i] < confidence[best])
+                    if (best < 0 || ladderConfidence[i] < ladderConfidence[best])
                     {
                         best = i;
                     }
@@ -420,7 +545,110 @@ public static class Il2pCodec
             }
         }
 
+        if (!bitConfidence.IsEmpty)
+        {
+            corrected = Chase(rs, working, original, bitConfidence, chase, out chasedBits);
+            if (corrected >= 0)
+            {
+                return corrected;
+            }
+        }
+
         original.CopyTo(working);
+        return -1;
+    }
+
+    /// <summary>
+    /// Chase decoding: flips combinations of the block's least-confident bits and retries
+    /// Reed-Solomon on each flipped word, under <paramref name="budget"/>. Candidates run
+    /// smallest-combination-first over weakest-first-ranked bits, so the most probable
+    /// error patterns are tried first - though with each attempt individually bound by the
+    /// budget's reserve discipline, order decides speed far more than outcome.
+    /// </summary>
+    /// <returns>Corrected byte count of the first accepted candidate (the flipped bits are
+    /// counted separately in <paramref name="chasedBits"/>), or -1 when no candidate is
+    /// accepted. <paramref name="working"/> holds the decoded block on success.</returns>
+    private static int Chase(
+        ReedSolomon rs, Span<byte> working, ReadOnlySpan<byte> original,
+        ReadOnlySpan<float> bitConfidence, ChaseBudget budget, out int chasedBits)
+    {
+        chasedBits = 0;
+        int totalBits = original.Length * 8;
+        int width = Math.Min(budget.Width, totalBits);
+        int maxFlips = Math.Min(budget.MaxFlips, width);
+        if (maxFlips < 1)
+        {
+            return -1;
+        }
+
+        // The width lowest-confidence bit positions, weakest first (partial selection
+        // sort, as the erasure ladder's - same salvage-path reasoning).
+        Span<int> weakestBits = stackalloc int[width];
+        for (int k = 0; k < width; k++)
+        {
+            int best = -1;
+            for (int i = 0; i < totalBits; i++)
+            {
+                if (weakestBits[..k].Contains(i))
+                {
+                    continue;
+                }
+
+                if (best < 0 || bitConfidence[i] < bitConfidence[best])
+                {
+                    best = i;
+                }
+            }
+
+            weakestBits[k] = best;
+        }
+
+        // Enumerate combinations of ranks in lexicographic order per flip count: the
+        // wire is MSB-first, so rank r's wire bit is bit (index & 7) from the top of
+        // byte (index >> 3).
+        Span<int> combo = stackalloc int[maxFlips];
+        for (int flips = 1; flips <= maxFlips; flips++)
+        {
+            for (int i = 0; i < flips; i++)
+            {
+                combo[i] = i;
+            }
+
+            while (true)
+            {
+                original.CopyTo(working);
+                for (int i = 0; i < flips; i++)
+                {
+                    int bitIndex = weakestBits[combo[i]];
+                    working[bitIndex >> 3] ^= (byte)(0x80 >> (bitIndex & 7));
+                }
+
+                int corrected = rs.Decode(working, [], budget.MaxLocatedErrors);
+                if (corrected >= 0)
+                {
+                    chasedBits = flips;
+                    return corrected;
+                }
+
+                int pos = flips - 1;
+                while (pos >= 0 && combo[pos] == width - flips + pos)
+                {
+                    pos--;
+                }
+
+                if (pos < 0)
+                {
+                    break;
+                }
+
+                combo[pos]++;
+                for (int i = pos + 1; i < flips; i++)
+                {
+                    combo[i] = combo[i - 1] + 1;
+                }
+            }
+        }
+
         return -1;
     }
 }
