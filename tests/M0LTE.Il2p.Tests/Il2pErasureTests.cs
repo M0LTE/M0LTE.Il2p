@@ -86,9 +86,9 @@ public class Il2pErasureTests
     {
         // Deliberate: the header's 2-parity code affords no speculative erasures - a rung
         // spending both parity symbols is pure interpolation and would accept hallucinated
-        // headers that size bogus collections. Two damaged header bytes stay fatal however
-        // confidently they are flagged; the header's future is CRC-arbitrated chase, not
-        // erasures.
+        // headers that size bogus collections. On the per-byte confidence path two damaged
+        // header bytes stay fatal however confidently they are flagged; the header's rescue
+        // is bit-level chase decoding, which needs per-bit confidence (Il2pChaseTests).
         byte[] ax25 = TestFrame();
         byte[] wire = Il2pCodec.Encode(ax25, appendCrc: true);
         var confidence = new float[wire.Length];
